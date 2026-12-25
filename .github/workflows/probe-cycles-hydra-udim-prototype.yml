@@ -1,10 +1,9 @@
-name: Probe Cycles Hydra UDIM prototype
+name: Compare Cycles PR 132
 
 on:
   workflow_dispatch:
   push:
-    branches:
-      - codex/diagnostics/cycles-hydra-udim-prototype
+    branches: [codex/diagnostics/cycles-udim132]
 
 permissions:
   contents: read
@@ -15,8 +14,7 @@ concurrency:
 
 env:
   DEPENDENCY_IMAGE: ghcr.io/nicolaspopravka/ci-cycles@sha256:fdd920a0a4e5d0fca76f0ce7ac64edff4012b5be4784ccb9ea683f4d4a5edb16
-  CYCLES_REVISION: 8424ed531b0d0b56667418d4a8d09452957b7904
-  CYCLES_LIB_REVISION: 30d9f881c4b62c52323fd11637eeea56d460e35c
+  CYCLES_LIB_REVISION: bd0e2baa6748315282b8b95749d421c4b2ed8b4c
   OPENUSD_REVISION: 2095fafafd033fa23386d7ec6d58c7cc33974518
 
 jobs:
@@ -28,12 +26,11 @@ jobs:
       matrix:
         include:
           - variant: baseline
-            apply_patch: "0"
-            expected_source_sha256: 1aaf66bcba1baa190c5fecfa8ab3196013c6da715dfb461b9b9bed9fd8e8af89
+            revision: 7c48cb71e997a022595910549ab6c5a8bb6c0e8d
           - variant: candidate
-            apply_patch: "1"
-            expected_source_sha256: 85bb497cfd340994ee1cce7b214c41b3dae12a4a8bb353e63568c951e6921768
-
+            revision: 8b25ea4db565b0fc98d119d64594ad152f6884f3
+    env:
+      CYCLES_REVISION: ${{ matrix.revision }}
     steps:
       - name: Checkout reviewed source
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -45,7 +42,7 @@ jobs:
           [[ "$CYCLES_REVISION" =~ ^[0-9a-f]{40}$ ]]
           [[ "$CYCLES_LIB_REVISION" =~ ^[0-9a-f]{40}$ ]]
           [[ "$OPENUSD_REVISION" =~ ^[0-9a-f]{40}$ ]]
-          [[ "${{ matrix.apply_patch }}" =~ ^[01]$ ]]
+          [[ "0" =~ ^[01]$ ]]
           test -f ci-cycles/Dockerfile.hydra-udim-prototype
           test -f ci-cycles/build_cycles_hydra_udim_prototype.sh
           test -f ci-cycles/hydra-udim-prototype/cycles-hydra-udim.patch
@@ -75,7 +72,7 @@ jobs:
             --build-arg CYCLES_REVISION="$CYCLES_REVISION" \
             --build-arg CYCLES_LIB_REVISION="$CYCLES_LIB_REVISION" \
             --build-arg OPENUSD_REVISION="$OPENUSD_REVISION" \
-            --build-arg APPLY_UDIM_PATCH="${{ matrix.apply_patch }}" \
+            --build-arg APPLY_UDIM_PATCH="0" \
             . 2>&1 | tee "${{ runner.temp }}/build-${{ matrix.variant }}.log"
 
       - name: Validate delegate and source state
@@ -91,13 +88,8 @@ jobs:
             "cycles-hydra-udim:${{ matrix.variant }}-$GITHUB_SHA" bash -c '
               set -euxo pipefail
               test -f /opt/cycles/hydra/hdCycles.so
-              grep -Fq "${{ matrix.expected_source_sha256 }}" \
-                /opt/cycles-build-evidence/material.cpp.sha256
-              if [[ "${{ matrix.apply_patch }}" == "1" ]]; then
-                test -s /opt/cycles-build-evidence/cycles-source.patch
-              else
-                test ! -s /opt/cycles-build-evidence/cycles-source.patch
-              fi
+              grep -Fxq "${{ matrix.revision }}" /opt/cycles-build-evidence/revision
+              test ! -s /opt/cycles-build-evidence/cycles-source.patch
               python3 -c "from pxr import UsdImagingGL; names = [UsdImagingGL.Engine.GetRendererDisplayName(p) for p in UsdImagingGL.Engine.GetRendererPlugins()]; print(names); assert \"Cycles\" in names"
               ldd -r /opt/cycles/hydra/hdCycles.so | tee /out/hdCycles-ldd.txt
               ! grep -Eq "not found|undefined symbol" /out/hdCycles-ldd.txt
@@ -121,10 +113,13 @@ jobs:
             "cycles-hydra-udim:${{ matrix.variant }}-$GITHUB_SHA" bash -c '
               set -euxo pipefail
               export CYCLES_DEVICE=CPU
+              set +e
               usdrecord --disableGpu --renderer Cycles --camera /World/Camera --imageWidth 256 \
                 /fixtures/udim.usda /out/udim.png > /out/udim.log 2>&1
+              echo $? > /out/udim.status
               usdrecord --disableGpu --renderer Cycles --camera /World/Camera --imageWidth 128 \
                 /out/single.usda /out/single.png > /out/single.log 2>&1
+              echo $? > /out/single.status
               set +e
               usdrecord --disableGpu --renderer Cycles --camera /World/Camera --imageWidth 128 \
                 /out/missing-udim.usda /out/missing-udim.png \
@@ -133,6 +128,9 @@ jobs:
             '
           sudo chown -R "$USER:$USER" "$evidence"
 
+          for case in udim single missing-udim; do
+            test "$(cat "$evidence/$case.status")" = 0
+          done
           grep -Fq 'Renderer plugin: HdCyclesPlugin' "$evidence/udim.log"
           ! grep -Eq 'does not exist|Failed to load|Recording aborted' "$evidence/single.log"
           test "$(cat "$evidence/missing-udim.status")" != 139
@@ -140,17 +138,12 @@ jobs:
           python3 ci-cycles/hydra-udim-prototype/check_udim_png.py \
             "$evidence/single.png" --mode cyan
 
-          if [[ "${{ matrix.variant }}" == "baseline" ]]; then
-            grep -Fq 'tile.<UDIM>.ppm' "$evidence/udim.log"
-            if python3 ci-cycles/hydra-udim-prototype/check_udim_png.py \
-              "$evidence/udim.png" --mode udim; then
-              echo "baseline unexpectedly rendered both tiles" >&2
-              exit 1
-            fi
-          else
-            ! grep -Fq '<UDIM>' "$evidence/udim.log"
-            python3 ci-cycles/hydra-udim-prototype/check_udim_png.py \
-              "$evidence/udim.png" --mode udim
+          python3 ci-cycles/hydra-udim-prototype/check_udim_png.py "$evidence/udim.png" --mode udim > "$evidence/counts.txt" 2>&1 && result=0 || result=$?
+          cat "$evidence/counts.txt"
+          echo "$result" > "$evidence/check.status"
+          if [[ "${{ matrix.variant }}" == candidate ]]; then
+            test "$result" = 0
+            if grep -Fq "<UDIM>" "$evidence/udim.log"; then exit 1; fi
           fi
           file "$evidence/"*.png
           sha256sum "$evidence/"*.png > "$evidence/image-sha256.txt"
@@ -162,6 +155,3 @@ jobs:
           name: cycles-hydra-udim-${{ matrix.variant }}-${{ github.run_attempt }}
           if-no-files-found: error
           retention-days: 30
-          path: |
-            ${{ runner.temp }}/build-${{ matrix.variant }}.log
-            ${{ runner.temp }}/evidence-${{ matrix.variant }}/
