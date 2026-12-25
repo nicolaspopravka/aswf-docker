@@ -155,3 +155,6 @@ jobs:
           name: cycles-hydra-udim-${{ matrix.variant }}-${{ github.run_attempt }}
           if-no-files-found: error
           retention-days: 30
+          path: |
+            ${{ runner.temp }}/build-${{ matrix.variant }}.log
+            ${{ runner.temp }}/evidence-${{ matrix.variant }}/
